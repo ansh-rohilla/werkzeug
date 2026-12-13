@@ -1,6 +1,7 @@
 import datetime as dt
 import json
 from io import BytesIO
+from io import RawIOBase
 
 import pytest
 
@@ -13,6 +14,7 @@ from werkzeug.datastructures import MIMEAccept
 from werkzeug.datastructures import MultiDict
 from werkzeug.datastructures import WWWAuthenticate
 from werkzeug.exceptions import BadRequest
+from werkzeug.exceptions import ClientDisconnected
 from werkzeug.exceptions import SecurityError
 from werkzeug.exceptions import UnsupportedMediaType
 from werkzeug.http import COEP
@@ -739,6 +741,31 @@ def test_other_method_payload():
     )
     assert req.data == data
     assert isinstance(req.stream, _LimitedStream)
+
+
+@pytest.mark.parametrize("max_content_length", (None, 1024))
+def test_terminated_stream_disconnection(max_content_length):
+    class DisconnectedInput(RawIOBase):
+        def readable(self):
+            return True
+
+        def readinto(self, buffer):
+            raise ConnectionResetError("client disconnected")
+
+    ok_req = wrappers.Request(
+        {"wsgi.input": BytesIO(b"hello"), "wsgi.input_terminated": True}
+    )
+    ok_req.max_content_length = max_content_length
+    assert isinstance(ok_req.stream, _LimitedStream)
+    assert ok_req.stream.read() == b"hello"
+
+    bad_req = wrappers.Request(
+        {"wsgi.input": DisconnectedInput(), "wsgi.input_terminated": True}
+    )
+    bad_req.max_content_length = max_content_length
+    assert isinstance(bad_req.stream, _LimitedStream)
+    with pytest.raises(ClientDisconnected):
+        bad_req.stream.read()
 
 
 def test_urlfication():

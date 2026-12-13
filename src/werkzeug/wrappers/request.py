@@ -555,17 +555,15 @@ class Request(_SansIORequest):
             raise RequestEntityTooLarge()
 
         # A WSGI server can set this to indicate that it terminates the input
-        # stream. In that case the stream is safe without wrapping, or can
-        # enforce a max length.
+        # stream, so it can be read without a content length. Wrap it so read
+        # errors still raise ClientDisconnected and max_content_length is
+        # enforced when set.
         if "wsgi.input_terminated" in self.environ:
-            if self.max_content_length is not None:
-                # If this is moved above, it can cause the stream to hang if a
-                # read attempt is made when the client sends no data. For
-                # example, the development server does not handle buffering
-                # except for chunked encoding.
-                return _LimitedStream(stream, self.max_content_length, is_max=True)  # type: ignore[return-value]
-
-            return stream
+            # If this is moved above, it can cause the stream to hang if a
+            # read attempt is made when the client sends no data. For
+            # example, the development server does not handle buffering
+            # except for chunked encoding.
+            return _LimitedStream(stream, self.max_content_length, is_max=True)  # type: ignore[return-value]
 
         # No limit given, stream can't be read safely, return empty.
         if self.content_length is None:

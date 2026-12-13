@@ -199,6 +199,75 @@ def test_limited_stream_read_with_raw_io():
     assert stream.read() == b"fo"
 
 
+def test_limited_stream_no_limit():
+    class ReadOnlyStream:
+        def __init__(self, data: bytes, fail: bool = False) -> None:
+            self.buf = io.BytesIO(data)
+            self.fail = fail
+
+        def read(self, size: int | None = None) -> bytes:
+            if self.fail:
+                raise ConnectionResetError("client disconnected")
+            return self.buf.read(size)
+
+    stream = wsgi._LimitedStream(io.BytesIO(b"hello world"), None, is_max=True)
+    assert not stream.is_exhausted
+    assert stream.read() == b"hello world"
+    assert stream.read() == b""
+    assert stream.tell() == 11
+    assert not stream.is_exhausted
+
+    read_only = wsgi._LimitedStream(ReadOnlyStream(b"hello"), None, is_max=True)
+    assert read_only.read() == b"hello"
+    assert read_only.read() == b""
+
+    failing = wsgi._LimitedStream(ReadOnlyStream(b"", fail=True), None, is_max=True)
+    with pytest.raises(ClientDisconnected):
+        failing.read()
+
+
+@pytest.mark.parametrize("limit", (None, 1024))
+def test_get_input_stream_disconnection(limit: int | None) -> None:
+    class DisconnectedInput(io.RawIOBase):
+        def readable(self) -> bool:
+            return True
+
+        def readinto(self, buffer: bytearray) -> int:  # type: ignore[override]
+            raise ConnectionResetError("client disconnected")
+
+    environ = {
+        "wsgi.input": DisconnectedInput(),
+        "wsgi.input_terminated": True,
+    }
+    with pytest.deprecated_call():
+        stream = wsgi.get_input_stream(environ, max_content_length=limit)
+
+    with pytest.raises(ClientDisconnected):
+        stream.read()
+
+
+def test_get_input_stream_unsafe_fallback_disconnection() -> None:
+    class DisconnectedInput(io.RawIOBase):
+        def readable(self) -> bool:
+            return True
+
+        def readinto(self, buffer: bytearray) -> int:  # type: ignore[override]
+            raise ConnectionResetError("client disconnected")
+
+    with pytest.deprecated_call():
+        ok_stream = wsgi.get_input_stream(
+            {"wsgi.input": io.BytesIO(b"hello")}, safe_fallback=False
+        )
+    assert ok_stream.read() == b"hello"
+
+    with pytest.deprecated_call():
+        bad_stream = wsgi.get_input_stream(
+            {"wsgi.input": DisconnectedInput()}, safe_fallback=False
+        )
+    with pytest.raises(ClientDisconnected):
+        bad_stream.read()
+
+
 def test_get_host_fallback():
     request = EnvironBuilder(
         environ_overrides={

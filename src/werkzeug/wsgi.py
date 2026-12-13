@@ -210,7 +210,7 @@ def _get_input_stream(
         and isinstance(stream, io.BytesIO)
         and stream.getbuffer().nbytes == 0
     ):
-        return environ["wsgi.input_stream"]  # type: ignore[no-any-return]
+        return _LimitedStream(environ["wsgi.input"], None, is_max=True)  # type: ignore[return-value]
 
     return stream
 
@@ -444,7 +444,8 @@ class _LimitedStream(io.RawIOBase):
 
     :param stream: The stream to read from. Must be a readable binary IO object.
     :param limit: The limit in bytes to not read past. Should be either the
-        ``Content-Length`` header value or ``request.max_content_length``.
+        ``Content-Length`` header value, ``request.max_content_length``, or
+        ``None`` for an unlimited stream.
     :param is_max: Whether the given ``limit`` is ``request.max_content_length``
         instead of the ``Content-Length`` header value. This changes how
         exhausted and disconnect events are handled.
@@ -462,7 +463,9 @@ class _LimitedStream(io.RawIOBase):
         Implements ``io.RawIOBase`` rather than ``io.IOBase``.
     """
 
-    def __init__(self, stream: t.IO[bytes], limit: int, is_max: bool = False) -> None:
+    def __init__(
+        self, stream: t.IO[bytes], limit: int | None, is_max: bool = False
+    ) -> None:
         self._stream = stream
         self._pos = 0
         self.limit = limit
@@ -471,7 +474,7 @@ class _LimitedStream(io.RawIOBase):
     @property
     def is_exhausted(self) -> bool:
         """Whether the current stream position has reached the limit."""
-        return self._pos >= self.limit
+        return self.limit is not None and self._pos >= self.limit
 
     def on_exhausted(self) -> None:
         """Called when attempting to read after the limit has been reached. If
@@ -499,7 +502,7 @@ class _LimitedStream(io.RawIOBase):
         .. versionchanged:: 2.3
             Any return value is ignored.
         """
-        if not self._limit_is_max or error is not None:
+        if (not self._limit_is_max and self.limit is not None) or error is not None:
             raise ClientDisconnected()
 
         # If the limit is a maximum, then we may have read zero bytes because the
@@ -526,15 +529,15 @@ class _LimitedStream(io.RawIOBase):
 
     def readinto(self, b: bytearray) -> int | None:  # type: ignore[override]
         size = len(b)
-        remaining = self.limit - self._pos
+        remaining = None if self.limit is None else self.limit - self._pos
 
-        if remaining <= 0:
+        if remaining is not None and remaining <= 0:
             self.on_exhausted()
             return 0
 
         if hasattr(self._stream, "readinto"):
             # Use stream.readinto if it's available.
-            if size <= remaining:
+            if remaining is None or size <= remaining:
                 # The size fits in the remaining limit, use the buffer directly.
                 try:
                     out_size: int | None = self._stream.readinto(b)
@@ -559,8 +562,10 @@ class _LimitedStream(io.RawIOBase):
                     b[:out_size] = temp_b[:out_size]
         else:
             # WSGI requires that stream.read is available.
+            read_size = size if remaining is None else min(size, remaining)
+
             try:
-                data = self._stream.read(min(size, remaining))
+                data = self._stream.read(read_size)
             except (OSError, ValueError) as e:
                 self.on_disconnect(error=e)
                 return 0
